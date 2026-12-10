@@ -138,10 +138,23 @@ def scenario_guards():
 
 
 def main():
+    import threading
     env = dict(os.environ, PORT=str(PORT), HOST="127.0.0.1")
-    proc = subprocess.Popen([sys.executable, APP], env=env,
+    proc = subprocess.Popen([sys.executable, "-u", APP], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True)
+                            text=True, bufsize=1)
+    logs = []
+
+    def drain():
+        try:
+            for line in proc.stdout:
+                logs.append(line.rstrip("\n"))
+        except Exception:
+            pass
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+    failed = None
     try:
         for _ in range(100):
             try:
@@ -154,15 +167,23 @@ def main():
         scenario_a()
         scenario_b()
         scenario_guards()
-        print("全部场景通过")
-    except Exception:
-        if proc.stdout:
-            print("---- 服务输出 ----")
-            print(proc.stdout.read())
-        raise
+        print("全部场景通过", flush=True)
+    except Exception as e:
+        failed = e
+        print(f"测试失败: {type(e).__name__}: {e}", flush=True)
     finally:
         proc.terminate()
-        proc.wait(timeout=5)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        reader.join(timeout=3)
+    if failed is not None:
+        print("---- 服务输出（最后 80 行）----", flush=True)
+        for line in logs[-80:]:
+            print(line, flush=True)
+        raise failed
 
 
 if __name__ == "__main__":

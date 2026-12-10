@@ -1,20 +1,24 @@
 /*
- * inspect.c - 验片进程（试扫样例，Linux ELF）
+ * inspect.c - 常驻验片进程（试扫样例，Linux ELF，PID 不变）
  *
- * 以只读方式挂接采集进程创建的共享帧区，按 stdin 命令逐行工作：
+ * 以只读方式挂接采集进程创建的共享帧区（映射覆盖全部 GSB_MAX_SLOTS 个
+ * 槽页），按 stdin 命令逐行工作：
  *
  *   FILM <片号>
- *       查片号目录，找到该片"原来的槽"，读该槽上行灰度，
- *       回写实读灰度和上行的来源片号标签。
- *       此后进程停在上/下行之间，等 STEP 才读下行——
- *       这期间采集进程可照常写槽。
+ *       查片号目录找到该片“原来的槽”。先读头区 ret_open 判断槽是否仍开放：
+ *         - 已回收（槽页已被 ftruncate 收走）：只回
+ *           ERR reclaimed film=.. slot=..，绝不解引用该槽，进程不退出；
+ *         - 开放：读该槽上行灰度，回写实读灰度和上行来源片号标签，
+ *           随后停在上/下行之间等 STEP。
  *   STEP
- *       读同一槽的下行灰度与来源片号标签。
+ *       读同一槽的下行灰度与来源片号标签（同样先做回收边界判断）。
  *   DUMP
- *       回显各槽当前的行标签（排查用）。
+ *       回显当前开放槽的行标签（只遍历未被收走的槽页）。
  *   PING / QUIT
  *
  * 每条命令回一行：OK ... 或 ERR ...。
+ * 注意：本进程是“常驻、受保护”的验片端；对已回收槽的无防护直读复现
+ * 由独立的 elf/probe.c 子进程承担（它会因 SIGBUS 被终止）。
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -36,7 +40,9 @@ static void die(const char *msg)
     exit(1);
 }
 
-/* 验片进程只读挂接；采集进程可能尚未建好帧区，稍等重试。 */
+/* 验片进程只读挂接；采集进程可能尚未建好帧区，稍等重试。
+ * 映射长度取完整布局（全槽映射）；帧区缩短后旧映射仍然存在，
+ * 但本进程只在边界检查通过后才解引用槽页。 */
 static gsb_shared_t *shm_attach(void)
 {
     int fd = -1;
@@ -89,14 +95,13 @@ int main(void)
     char line[1024];
 
     shm_attach();
-    printf("READY inspect\n");
+    printf("READY inspect pid=%ld\n", (long)getpid());
     fflush(stdout);
 
     while (fgets(line, sizeof line, stdin)) {
         if (strncmp(line, "FILM ", 5) == 0) {
             unsigned long film;
             uint32_t slot;
-            const gsb_slot_t *s;
 
             if (sscanf(line + 5, "%lu", &film) != 1 || film == 0 ||
                 film > 0x7fffffffUL) {
@@ -107,35 +112,48 @@ int main(void)
                 printf("ERR not-found film=%lu\n", film);
                 goto out;
             }
+            /* 关键边界：槽已随缩容被回收时，只上报回收与原槽号，不直读。 */
+            if (!gsb_slot_is_open(slot, g_shm->ret_open)) {
+                printf("ERR reclaimed film=%lu slot=%u\n", film, slot);
+                goto out;
+            }
             cur_film = (uint32_t)film;
             cur_slot = slot;
             have_film = 1;
-            s = &g_shm->slots[slot];
+            const gsb_slot_t *s = &g_shm->slots[slot].data;
             printf("OK UPPER film=%u slot=%u src=%u gray=", cur_film, cur_slot,
                    s->upper_film);
             print_gray(s->upper);
             printf("\n");
         } else if (strncmp(line, "STEP", 4) == 0) {
-            const gsb_slot_t *s;
-
             if (!have_film) {
                 printf("ERR not-held\n");
                 goto out;
             }
-            s = &g_shm->slots[cur_slot];
+            if (!gsb_slot_is_open(cur_slot, g_shm->ret_open)) {
+                have_film = 0;
+                printf("ERR reclaimed film=%u slot=%u\n", cur_film, cur_slot);
+                goto out;
+            }
+            const gsb_slot_t *s = &g_shm->slots[cur_slot].data;
             printf("OK LOWER film=%u slot=%u src=%u gray=", cur_film, cur_slot,
                    s->lower_film);
             print_gray(s->lower);
             printf("\n");
             have_film = 0;
         } else if (strncmp(line, "DUMP", 4) == 0) {
-            printf("OK DUMP");
-            for (int i = 0; i < GSB_SLOTS; i++)
-                printf(" s%du=%u s%dl=%u", i, g_shm->slots[i].upper_film, i,
-                       g_shm->slots[i].lower_film);
+            uint32_t ret_open = g_shm->ret_open;
+            uint32_t open_count = GSB_REG_SLOTS + ret_open;
+            if (open_count > GSB_MAX_SLOTS)
+                open_count = GSB_MAX_SLOTS;
+            printf("OK DUMP ret_open=%u", ret_open);
+            for (uint32_t i = 0; i < open_count; i++) {
+                const gsb_slot_t *s = &g_shm->slots[i].data;
+                printf(" s%du=%u s%dl=%u", i, s->upper_film, i, s->lower_film);
+            }
             printf("\n");
         } else if (strncmp(line, "PING", 4) == 0) {
-            printf("OK PONG\n");
+            printf("OK PONG pid=%ld\n", (long)getpid());
         } else if (strncmp(line, "QUIT", 4) == 0) {
             break;
         } else {

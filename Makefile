@@ -5,7 +5,7 @@ endif
 CFLAGS ?= -O2 -Wall -Wextra -std=c11
 LDLIBS ?= -lrt
 
-all: bin/acquire bin/inspect
+all: bin/acquire bin/inspect bin/probe
 
 bin:
 	mkdir -p bin
@@ -16,8 +16,12 @@ bin/acquire: elf/acquire.c elf/shared.h | bin
 bin/inspect: elf/inspect.c elf/shared.h | bin
 	$(CC) $(CFLAGS) -o $@ elf/inspect.c $(LDLIBS)
 
+bin/probe: elf/probe.c elf/shared.h | bin
+	$(CC) $(CFLAGS) -o $@ elf/probe.c $(LDLIBS)
+
 test: all
 	python3 tests/test_scenarios.py
+	python3 tests/test_retention.py
 
 clean:
 	rm -rf bin
